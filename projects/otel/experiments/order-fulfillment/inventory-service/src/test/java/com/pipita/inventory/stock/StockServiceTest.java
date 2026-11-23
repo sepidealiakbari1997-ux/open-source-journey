@@ -1,7 +1,6 @@
 package com.pipita.inventory.stock;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import java.util.Arrays;
 import java.util.concurrent.CountDownLatch;
@@ -12,6 +11,8 @@ import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.test.context.ActiveProfiles;
+
+import com.pipita.inventory.stock.constant.StockReservationResult;
 
 @SpringBootTest
 @ActiveProfiles("test")
@@ -33,7 +34,7 @@ public class StockServiceTest {
         repository.save(initialStock);
 
         try {
-            service.reserve(sku, 3);
+            assertEquals(StockReservationResult.RESERVED, service.reserve(sku, 3));
 
             Stock finalStock = repository.findById(sku).orElseThrow();
             assertEquals(7L, finalStock.getAvailableQuantity());
@@ -53,9 +54,7 @@ public class StockServiceTest {
         repository.save(initialStock);
 
         try {
-            assertThrows(
-                    IllegalArgumentException.class,
-                    () -> service.reserve(sku, 11L));
+            assertEquals(StockReservationResult.INSUFFICIENT_STOCK, service.reserve(sku, 11L));
 
             Stock finalStock = repository.findById(sku).orElseThrow();
             assertEquals(availableQuantity, finalStock.getAvailableQuantity());
@@ -90,11 +89,10 @@ public class StockServiceTest {
             ready.countDown();
             try {
                 if (start.await(20, TimeUnit.SECONDS)) {
-                    try {
-                        service.reserve(sku, quantity);
-                        successes.incrementAndGet();
-                    } catch (IllegalArgumentException e) {
-                        rejections.incrementAndGet();
+                    switch (service.reserve(sku, quantity)) {
+                        case RESERVED -> successes.incrementAndGet();
+                        case INSUFFICIENT_STOCK -> rejections.incrementAndGet();
+                        case UNKNOWN_SKU -> throw new AssertionError("Test stock unexpectedly missing");
                     }
                 }
             } catch (InterruptedException e) {

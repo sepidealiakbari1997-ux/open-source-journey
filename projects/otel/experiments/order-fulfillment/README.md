@@ -1,6 +1,6 @@
 # Order fulfillment experiment
 
-**Status: Inventory stock slice implemented.** PostgreSQL, migrations, and transactional stock deduction are working, with three integration tests reported passing by the developer. The rest of this document describes the intended workflow; Order, Fulfillment, reservation decisions, and messaging are not implemented. The neighboring `otel-demo` remains the tracing baseline.
+**Status: Inventory reservation slice implemented.** PostgreSQL stock handling, durable decisions, an atomic pending-event outbox, and duplicate-order recovery are implemented. Targeted tests have passed as recorded below. Order, Fulfillment, the HTTP reservation API, and RabbitMQ publication remain planned. `otel-demo` remains the tracing baseline.
 
 ## Goal and learning approach
 
@@ -125,6 +125,8 @@ Inventory's durable idempotency makes the retry safe. Technical failures must no
 
 ## Inventory → Fulfillment: RabbitMQ
 
+**Implementation update — 2026-11-23:** Inventory now uses the separate `reservation_outbox` table described in the milestone below, rather than a publication-status column. The status-based approach below is retained as design rationale; the publisher and RabbitMQ behavior are still planned.
+
 ### Remember the obligation to publish
 
 A successful reservation is saved with `notificationStatus=PENDING` in the stock transaction. A worker publishes `InventoryReserved`, then marks it `PUBLISHED` after broker confirmation and successful routing checks.
@@ -205,9 +207,9 @@ Check the affected row count and current state. Do not perform an unconditional 
 
 A late reservation result must not move `PREPARING` backward. Completion/retry tracking for the worker must also recognize that an order already advanced to `PREPARING` no longer needs another reservation attempt.
 
-## Why publication status is enough for this scope
+## Design evolution: publication status versus outbox
 
-Each successful reservation has one fulfillment notification, and each shipment has one creation notification. Persisting publication state with the business change can represent those obligations without a separate outbox table, provided the event identity and original data survive retries.
+**Earlier design alternative:** Each successful reservation has one fulfillment notification, and each shipment has one creation notification. Persisting publication state with the business change can represent those obligations without a separate outbox table, provided the event identity and original data survive retries.
 
 A separate transactional outbox becomes useful when one record generates several independent events, historical payloads must survive later updates, or a deletion must still be announced. For example, one `PENDING` flag on a shipment cannot represent both an unpublished `ShipmentCreated` and an unpublished `ShipmentDispatched` after its current state changes.
 
@@ -319,4 +321,41 @@ The tests verify committed deduction (10 → 7), insufficient-stock rejection wi
 
 Tests were run by the developer, not rerun by the assistant during documentation. No end-to-end three-service result is claimed. No telemetry experiment has yet been run against this Inventory service.
 
-**Single next action:** Design a durable reservation record keyed by order ID, so repeat requests cannot deduct stock twice.
+## 2026-11-23 — Durable decisions and atomic outbox
+
+### Current implementation
+
+- `ReservationDecisionService.makeDecision()` first returns an existing decision for the order UUID. Otherwise it calls stock reservation, maps the returned business outcome, persists the new decision, and persists an outbox entry only for `RESERVED`. These operations share one transaction.
+- `StockService.reserve()` returns an enum for expected outcomes. Missing SKU and insufficient stock no longer throw runtime business exceptions that would mark the shared transaction rollback-only. Invalid quantity still throws; technical failures propagate.
+- V3 creates `reservation_decision`, with UUID primary key, requested SKU/quantity, valid status/reason constraints, and a reason required only for rejections. Unknown SKU is stored without a stock foreign key.
+- V4 creates `reservation_outbox`, with `order_id` as primary key and foreign key to the decision. The ORM maps this dependency using `@OneToOne` and `@MapsId`; both entities use explicit `EntityManager.persist()`, without cascade. The outbox is a durable list of pending reserved order IDs, not yet a published message store.
+- `ReservationService.reserveOrRetrieve()` disallows an ambient transaction (`Propagation.NEVER`). After the transactional decision call rolls back a concurrent duplicate, it retrieves the committed decision in a fresh transaction. Recovery recognizes only SQLSTATE `23505` with constraint `reservation_decision_pkey`; other integrity failures propagate. If the decision is absent, the original integrity error is rethrown.
+- Request SKU and quantity are assumed immutable for each order ID by contract. Conflicting retry payload validation remains deferred. The DTO annotations alone do not establish service-method validation.
+
+The outbox no longer needs a `PENDING`/`PUBLISHED` column: row presence represents pending publication. The intended publisher will retrieve immutable decision data and remove the outbox entry only after safe broker handoff. That publisher is not implemented. Replaying an existing decision does not recreate a removed entry.
+
+### Tests and observed results
+
+All database tests use `@ActiveProfiles("test")` and database `inventory_test`. Reservation tests have no outer test transaction, so verification occurs after service commit or rollback.
+
+| Test class | Scope | Verified run |
+|---|---|---|
+| `ReservationDecisionTest` | Successful reservation/outbox; insufficient-stock and unknown-SKU rejection; repeat success without another deduction; rejection after replenishment; retry after outbox deletion; concurrent same-order creation | Developer reported 7 tests, 0 failures, 0 errors |
+| `ReservationTest` | Ten concurrent coordinator calls all return the expected reserved result; one deduction, decision, and outbox | Developer reported 1 test, 0 failures, 0 errors |
+| `ReservationRollbackTest` | Outbox persistence failure rolls back flushed stock/decision writes | Assistant observed a passing targeted run with the five decision tests present at that time: 6 total, 0 failures, 0 errors |
+
+Commands from `inventory-service`:
+
+```bash
+./mvnw -Dtest=ReservationDecisionTest test
+./mvnw -Dtest=ReservationTest test
+./mvnw -Dtest=ReservationRollbackTest test
+```
+
+The last command selects the existing rollback test; no new execution of it is claimed by this documentation update. These results come from separate runs and different source snapshots; they are not a full-suite total.
+
+The rollback test uses a separate Spring-managed service bean with an EntityManager wrapper that delegates to the real transaction. When outbox persistence is attempted, it flushes pending SQL and throws a test exception. Verification confirms stock remains unchanged and neither decision nor outbox survives. It tests rollback after SQL execution, not a broker outage or a commit-time PostgreSQL constraint failure.
+
+Concurrent tests accept only the specific decision primary-key violation for direct `makeDecision()` calls; the coordinator test accepts no escaping worker exception. The database primary keys limit each order to one decision and one pending outbox entry. Stock assertions verify only one deduction. Workers have bounded waits and cleanup requires executor termination, but a cleanup failure may obscure the original failure. Start latches do not guarantee overlapping lookups, so these runs do not deterministically prove the collision/recovery branch was taken.
+
+**Single next action:** Design the first outbox publisher step: read pending reservations and define when publication permits removing an outbox entry.

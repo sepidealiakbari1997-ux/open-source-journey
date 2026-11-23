@@ -2,7 +2,33 @@
 
 ## Current stage
 
-Observed incoming HTTP and outgoing HTTP client spans in Jaeger. The application now makes two sequential calls to Postman Echo, producing sibling child spans. An echoed `traceparent` was matched to the outgoing client span in the one-call version. Receiving-side span creation in another instrumented service has not been exercised. The order-fulfillment experiment now has an Inventory service connected to PostgreSQL, Flyway migrations, and three developer-reported passing stock integration tests. Order, Fulfillment, reservation idempotency, and messaging remain unimplemented. No upstream investigation or contribution has been recorded.
+Observed incoming HTTP and outgoing HTTP client spans in Jaeger. The application now makes two sequential calls to Postman Echo, producing sibling child spans. An echoed `traceparent` was matched to the outgoing client span in the one-call version. Receiving-side span creation in another instrumented service has not been exercised. The order-fulfillment experiment now has an Inventory service connected to PostgreSQL, Flyway migrations, and stock integration tests. Durable reservation decisions, order-ID idempotency, an atomic outbox, and duplicate-order recovery are now implemented and tested. Order, Fulfillment, the HTTP API, and message publication remain unimplemented. No upstream investigation or contribution has been recorded.
+
+## 2026-11-23 — Durable reservation decisions, outbox, and retry recovery
+
+**Goal:** Preserve reservation outcomes across retries, commit fulfillment notifications atomically, and handle concurrent duplicate order requests.
+
+**Work completed:**
+
+- Added UUID-keyed `ReservationDecision`, status/rejection enums, and V3 migration constraints. Decisions preserve SKU and quantity; committed rejections remain final after replenishment.
+- Changed stock reservation to return `RESERVED`, `UNKNOWN_SKU`, or `INSUFFICIENT_STOCK` instead of throwing for expected business outcomes. Technical failures still propagate.
+- Added V4 and `ReservationOutbox`, a one-column pending-order table. `@OneToOne` and `@MapsId` express the relationship to the decision. New reserved decisions and their outbox entries are explicitly persisted in the stock transaction; rejected decisions create no entry.
+- Added `ReservationService` as a coordinator outside the decision transaction. Only PostgreSQL unique violations (`23505`) for `reservation_decision_pkey` trigger retrieval after rollback. Unrelated failures propagate, and a missing winner preserves the original integrity exception.
+- Developed decision tests step by step, plus a rollback test with test-only failure injection. Updated stock tests for result enums.
+
+**Verification and outcomes:**
+
+- The developer ran `./mvnw -Dtest=ReservationDecisionTest test` and reported **7 tests, 0 failures, 0 errors** after adding concurrent same-order calls.
+- The developer ran `./mvnw -Dtest=ReservationTest test` and reported **1 test, 0 failures, 0 errors**: all ten coordinator calls returned the expected decision, stock was deducted once, and the decision/outbox remained present.
+- Earlier in this milestone, the assistant ran `./mvnw -Dtest=ReservationRollbackTest,ReservationDecisionTest test` and observed **6 tests passing** (the rollback test plus the five decision tests present then). This is historical targeted-run evidence, not a full-suite result for today's sources.
+- The rollback test flushes stock and decision changes to PostgreSQL, throws when outbox persistence is attempted, and verifies original stock plus absence of both decision and outbox. Production code is not altered for failure injection.
+- Documentation updates did not rerun application tests.
+
+**Learning:** Expected business rejection is a committed outcome, not a rollback exception. Catching a runtime failure after a nested transactional call does not clear rollback-only. Assigned IDs can make repository `save()` choose merge; explicit `persist()` expresses insert-only decisions. Flush executes SQL without committing. A publication obligation can be a pending order ID when its decision data is immutable and there is one event per order. Retry recovery belongs outside the failed transaction.
+
+**Limits/open questions:** Concurrent test latches coordinate starts, not the initial database lookup, so passing runs do not prove the duplicate-insert recovery branch executes every time. Shutdown failure can obscure an earlier test failure. The contract assumes the same order ID always has the same SKU and quantity; mismatch validation is deferred. No publisher, RabbitMQ integration, Order/Fulfillment implementation, or new service tracing exists yet. No full-suite result is claimed.
+
+**Single next action:** Design the first outbox publisher step: read pending reservations and define when publication permits removing an outbox entry.
 
 ## 2026-11-20 — Inventory stock persistence and concurrent deduction
 
