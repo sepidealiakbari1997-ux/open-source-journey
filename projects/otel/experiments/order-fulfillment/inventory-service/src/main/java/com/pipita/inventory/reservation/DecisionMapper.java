@@ -1,8 +1,7 @@
-package com.pipita.inventory.reservation.mapper;
+package com.pipita.inventory.reservation;
 
 import org.springframework.stereotype.Component;
 
-import com.pipita.inventory.reservation.ReservationDecision;
 import com.pipita.inventory.reservation.dto.ReservationRequest;
 import com.pipita.inventory.reservation.dto.ReservationResponse;
 

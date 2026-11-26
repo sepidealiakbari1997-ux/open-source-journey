@@ -2,9 +2,9 @@
 
 This journal tracks learning and progress toward meaningful open-source contributions. The initial target is **OpenTelemetry Java Instrumentation**; the plan will adapt to findings and upstream guidance.
 
-## Current position — 2026-11-23
+## Current position — 2026-11-26
 
-Incoming HTTP and outgoing client spans have been observed in Jaeger, including two sequential sibling calls to Postman Echo. Outgoing trace context was verified through echoed headers and a matching client span ID. See [learning notes](projects/otel/learning-notes.md) and the [reproducible experiment](projects/otel/experiments.md). Receiving-side span creation in another instrumented service has not been tested. The separate order-fulfillment experiment now includes database-backed Inventory stock handling and three developer-reported passing integration tests. Durable reservation decisions, an atomic outbox, and concurrent duplicate recovery now have targeted passing tests. Publication and the other services remain ahead. No upstream investigation or contribution has started.
+Incoming HTTP and outgoing client spans have been observed in Jaeger, including two sequential sibling calls to Postman Echo. Outgoing trace context was verified through echoed headers and a matching client span ID. See [learning notes](projects/otel/learning-notes.md) and the [reproducible experiment](projects/otel/experiments.md). Receiving-side span creation in another instrumented service has not been tested. The separate order-fulfillment experiment now includes database-backed Inventory stock handling and three developer-reported passing integration tests. Durable reservation decisions, an atomic outbox, and concurrent duplicate recovery now have targeted passing tests. Inventory now accepts HTTP reservations and publishes to RabbitMQ through a scheduled outbox worker; this flow was manually verified. Order and Fulfillment remain ahead. No upstream investigation or contribution has started.
 
 ## Learning and contribution milestones
 
@@ -26,4 +26,4 @@ Milestones 1 and 2 have an initial learning baseline and working experiment; chi
 
 ## Next action
 
-Design the first outbox publisher step: read pending reservations and define when publication permits removing an outbox entry. See the [order fulfillment experiment](projects/otel/experiments/order-fulfillment/README.md) for the implemented reservation slice and test evidence.
+Scaffold Fulfillment Service as an independent Maven project under order-fulfillment, then implement durable, duplicate-safe shipment creation from InventoryReserved events one small step at a time. See the [order fulfillment experiment](projects/otel/experiments/order-fulfillment/README.md) for the verified Inventory workflow.

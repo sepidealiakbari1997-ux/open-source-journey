@@ -1,19 +1,18 @@
 package com.pipita.inventory.reservation;
 
-import org.springframework.stereotype.Service;
-
-import com.pipita.inventory.reservation.constant.RejectionReason;
-import com.pipita.inventory.reservation.constant.ReservationStatus;
-import com.pipita.inventory.reservation.dto.ReservationRequest;
-import com.pipita.inventory.reservation.dto.ReservationResponse;
-import com.pipita.inventory.reservation.mapper.DecisionMapper;
-import com.pipita.inventory.stock.StockService;
-import com.pipita.inventory.stock.constant.StockReservationResult;
-
-import jakarta.transaction.Transactional;
-import jakarta.persistence.EntityManager;
 import java.util.Optional;
 import java.util.UUID;
+
+import jakarta.persistence.EntityManager;
+import jakarta.transaction.Transactional;
+
+import org.springframework.stereotype.Service;
+
+import com.pipita.inventory.outbox.ReservationOutbox;
+import com.pipita.inventory.reservation.dto.ReservationRequest;
+import com.pipita.inventory.reservation.dto.ReservationResponse;
+import com.pipita.inventory.stock.StockReservationResult;
+import com.pipita.inventory.stock.StockService;
 
 @Service
 public class ReservationDecisionService {
@@ -65,6 +64,7 @@ public class ReservationDecisionService {
     private void persistOutbox(ReservationDecision decision) {
         ReservationOutbox outbox = new ReservationOutbox();
         outbox.setDecision(decision);
+        outbox.setClaimedUntil(null); // New notifications are immediately eligible for claiming.
         entityManager.persist(outbox);
     }
 

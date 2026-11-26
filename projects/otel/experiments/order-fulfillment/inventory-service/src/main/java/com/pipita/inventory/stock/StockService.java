@@ -1,10 +1,8 @@
 package com.pipita.inventory.stock;
 
 import org.springframework.stereotype.Service;
-
 import org.springframework.transaction.annotation.Transactional;
 
-import com.pipita.inventory.stock.constant.StockReservationResult;
 
 @Service
 public class StockService {

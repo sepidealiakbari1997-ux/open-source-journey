@@ -1,4 +1,4 @@
-package com.pipita.inventory.stock.constant;
+package com.pipita.inventory.stock;
 
 public enum StockReservationResult {
     RESERVED,

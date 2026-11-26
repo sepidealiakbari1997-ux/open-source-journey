@@ -14,5 +14,28 @@ services:
       - inventory_data:/var/lib/postgresql/data
     restart: always
 
+  # ==========================
+  # Message Broker (RabbitMQ)
+  # ==========================
+  inventory-queue:
+    image: ${INVENTORY_QUEUE_IMAGE_NAME}
+    hostname: ${RABBITMQ_HOSTNAME}
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD}
+    ports:
+      - "127.0.0.1:${RABBITMQ_PORT}:5672"
+      - "127.0.0.1:${RABBITMQ_MANAGEMENT_PORT}:15672"
+    volumes:
+      - rabbitmq_data:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "check_running"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 30s
+    restart: always
+
 volumes:
   inventory_data:
+  rabbitmq_data:

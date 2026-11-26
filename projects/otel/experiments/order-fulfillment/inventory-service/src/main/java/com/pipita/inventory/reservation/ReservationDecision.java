@@ -2,9 +2,6 @@ package com.pipita.inventory.reservation;
 
 import java.util.UUID;
 
-import com.pipita.inventory.reservation.constant.RejectionReason;
-import com.pipita.inventory.reservation.constant.ReservationStatus;
-
 import jakarta.persistence.Column;
 import jakarta.persistence.Entity;
 import jakarta.persistence.EnumType;

@@ -1,15 +1,11 @@
 package com.pipita.inventory;
 
 import org.junit.jupiter.api.Test;
-import org.springframework.boot.test.context.SpringBootTest;
-import org.springframework.test.context.ActiveProfiles;
 
-@SpringBootTest
-@ActiveProfiles("test")
-class InventoryServiceApplicationTests {
+import com.pipita.inventory.support.InventoryIntegrationTest;
 
-	@Test
-	void contextLoads() {
-	}
-
+class InventoryServiceApplicationTests extends InventoryIntegrationTest {
+    @Test
+    void contextLoads() {
+    }
 }

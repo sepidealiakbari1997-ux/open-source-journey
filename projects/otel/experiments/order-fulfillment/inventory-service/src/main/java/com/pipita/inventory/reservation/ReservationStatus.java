@@ -1,4 +1,4 @@
-package com.pipita.inventory.reservation.constant;
+package com.pipita.inventory.reservation;
 
 public enum ReservationStatus {
     REJECTED, RESERVED

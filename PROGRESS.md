@@ -2,7 +2,35 @@
 
 ## Current stage
 
-Observed incoming HTTP and outgoing HTTP client spans in Jaeger. The application now makes two sequential calls to Postman Echo, producing sibling child spans. An echoed `traceparent` was matched to the outgoing client span in the one-call version. Receiving-side span creation in another instrumented service has not been exercised. The order-fulfillment experiment now has an Inventory service connected to PostgreSQL, Flyway migrations, and stock integration tests. Durable reservation decisions, order-ID idempotency, an atomic outbox, and duplicate-order recovery are now implemented and tested. Order, Fulfillment, the HTTP API, and message publication remain unimplemented. No upstream investigation or contribution has been recorded.
+Observed incoming HTTP and outgoing HTTP client spans in Jaeger. The application now makes two sequential calls to Postman Echo, producing sibling child spans. An echoed `traceparent` was matched to the outgoing client span in the one-call version. Receiving-side span creation in another instrumented service has not been exercised. The order-fulfillment experiment now has an Inventory service connected to PostgreSQL, Flyway migrations, and stock integration tests. Durable reservation decisions, order-ID idempotency, an atomic outbox, and duplicate-order recovery are now implemented and tested. Inventory now accepts HTTP reservation requests and publishes pending events to RabbitMQ through a scheduled, claim-based outbox worker. Order and Fulfillment remain unimplemented. No upstream investigation or contribution has been recorded.
+
+## 2026-11-26 — Inventory HTTP-to-RabbitMQ flow verified
+
+**Goal:** Publish committed reservations reliably from the outbox, automatically, without keeping a database transaction open during broker waits.
+
+**Work completed:**
+
+- Added RabbitMQ to Compose with local AMQP/management ports, persistent storage, and configuration from `.env`. The developer reported RabbitMQ 4.4.1 and verified management UI login. The management-image configuration replaces manual plugin activation for reproducible startup.
+- Declared durable direct exchange `inventory.events`, queue `fulfillment.reservations`, and binding key `inventory.reserved` through Spring AMQP configuration.
+- Implemented JSON `InventoryReserved` publication with persistent delivery, order ID as message ID, a unique per-attempt correlation ID, correlated confirms, mandatory publishing, and returned-message checks. NACK and unroutable returns have distinct exceptions. Confirmation waiting is bounded to five seconds; this is not an overall network-operation timeout.
+- Added V5's nullable `claimed_until` timestamp and mapped it as `Instant`. Claiming uses database time, pessimistic locking with Hibernate's skip-locked hint, a limited batch, and a short transaction. Event DTOs are assembled before leaving that transaction.
+- Implemented `ReservationOutboxManager`: claim ten entries for one minute, publish outside a database transaction, delete only after confirmed publication, and retain/log failures while continuing the batch. Interruption stops processing.
+- Added `OutboxScheduler` with a five-second fixed delay after completion. Scheduling is enabled at the application level, with the scheduler bean conditional on a property that is false in the test profile.
+- Added validated `POST /reservations` delegating to the reservation coordinator. Reorganized packages by responsibility and refactored tests to share fixtures, broker setup, and bounded concurrency helpers.
+
+**Commands/tests and evidence:**
+
+- The assistant ran `./mvnw clean test` after the test refactor on November 25 and observed **23 tests, 0 failures, 0 errors**.
+- After enabling scheduling with the job disabled under the test profile, the developer ran `./mvnw test` and reported **23 tests, 0 failures, 0 errors**. This is a separate reported run, not an assistant rerun of the latest source.
+- Tests cover real publication and JSON receipt, unroutable failure, simulated NACK, claim exclusion/expiry/concurrent outcomes, successful outbox removal, retention on routing failure, and recovery after restoring routing and expiring the claim.
+- The developer called `POST /reservations`, reported a successful response, saw the published message in RabbitMQ's management UI, and confirmed an empty outbox query for that order. See the [experiment runbook](projects/otel/experiments/order-fulfillment/README.md) for the exact request and queries.
+- No application tests were rerun during this documentation update.
+
+**Learning:** Exchanges route and queues store; connections/channels carry client operations. Broker ACK is not consumer completion and does not alone establish routing. A claim records temporary worker ownership, not another event. Expired claims recover abandoned work; duplicate publication remains possible. Fixed delay waits after job completion. Tests must explicitly disable background scheduling to preserve controlled state.
+
+**Limits/open questions:** No Fulfillment consumer or shipment has been implemented, so consumer deduplication and acknowledgement behavior remain unverified. Queue receipt and empty outbox demonstrate producer handoff, not consumer processing. Claim tests coordinate starts but do not deterministically hold a row locked to prove skip-locked behavior. Lease expiry can cause duplicate publication; deletion failure after publication also leads to retries. No tracing of this Inventory workflow or cross-service trace has been recorded. No upstream work is claimed.
+
+**Single next action:** Scaffold Fulfillment Service as an independent Maven project under order-fulfillment, then implement durable, duplicate-safe shipment creation from InventoryReserved events one small step at a time.
 
 ## 2026-11-23 — Durable reservation decisions, outbox, and retry recovery
 

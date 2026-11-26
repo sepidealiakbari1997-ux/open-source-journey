@@ -1,6 +1,6 @@
 # Order fulfillment experiment
 
-**Status: Inventory reservation slice implemented.** PostgreSQL stock handling, durable decisions, an atomic pending-event outbox, and duplicate-order recovery are implemented. Targeted tests have passed as recorded below. Order, Fulfillment, the HTTP reservation API, and RabbitMQ publication remain planned. `otel-demo` remains the tracing baseline.
+**Status: Inventory HTTP-to-RabbitMQ flow verified.** Inventory persists decisions and outbox entries, claims pending work, and publishes automatically to RabbitMQ. Successful broker handoff removes the outbox entry. Producer tests and a manual HTTP request have verified this flow; Order and Fulfillment remain planned. `otel-demo` remains the tracing baseline.
 
 ## Goal and learning approach
 
@@ -332,7 +332,7 @@ Tests were run by the developer, not rerun by the assistant during documentation
 - `ReservationService.reserveOrRetrieve()` disallows an ambient transaction (`Propagation.NEVER`). After the transactional decision call rolls back a concurrent duplicate, it retrieves the committed decision in a fresh transaction. Recovery recognizes only SQLSTATE `23505` with constraint `reservation_decision_pkey`; other integrity failures propagate. If the decision is absent, the original integrity error is rethrown.
 - Request SKU and quantity are assumed immutable for each order ID by contract. Conflicting retry payload validation remains deferred. The DTO annotations alone do not establish service-method validation.
 
-The outbox no longer needs a `PENDING`/`PUBLISHED` column: row presence represents pending publication. The intended publisher will retrieve immutable decision data and remove the outbox entry only after safe broker handoff. That publisher is not implemented. Replaying an existing decision does not recreate a removed entry.
+The outbox no longer needs a `PENDING`/`PUBLISHED` column: row presence represents pending publication. The intended publisher will retrieve immutable decision data and remove the outbox entry only after safe broker handoff. That publisher is now implemented; see the November 26 milestone below. Replaying an existing decision does not recreate a removed entry.
 
 ### Tests and observed results
 
@@ -358,4 +358,94 @@ The rollback test uses a separate Spring-managed service bean with an EntityMana
 
 Concurrent tests accept only the specific decision primary-key violation for direct `makeDecision()` calls; the coordinator test accepts no escaping worker exception. The database primary keys limit each order to one decision and one pending outbox entry. Stock assertions verify only one deduction. Workers have bounded waits and cleanup requires executor termination, but a cleanup failure may obscure the original failure. Start latches do not guarantee overlapping lookups, so these runs do not deterministically prove the collision/recovery branch was taken.
 
-**Single next action:** Design the first outbox publisher step: read pending reservations and define when publication permits removing an outbox entry.
+## 2026-11-26 — Scheduled Inventory publication
+
+### Current packages
+
+| Package | Responsibility |
+|---|---|
+| `stock` | Stock persistence, locking, and deduction outcomes |
+| `reservation` | HTTP controller, durable decisions, duplicate recovery, request/response DTOs |
+| `outbox` | Pending entries, claims, and publication orchestration |
+| `event` | `InventoryReserved` event record |
+| `messaging` | RabbitMQ topology, publisher, and publication exceptions |
+| `job` | Conditional fixed-delay scheduler |
+
+The earlier publication-status alternative is design history. Current Inventory uses `reservation_outbox` row presence for pending publication, plus nullable `claimed_until` for a temporary claim. No `PUBLISHED` column is used.
+
+### Current processing behavior
+
+1. `POST /reservations` validates the request and invokes `ReservationService.reserveOrRetrieve()`.
+2. A new accepted decision commits stock deduction, the decision, and an unclaimed outbox entry together. Rejected decisions have no fulfillment notification.
+3. `OutboxScheduler` calls the manager, then waits five seconds after completion before its next run.
+4. `ReservationOutboxService` claims up to ten eligible entries until database time plus one minute. Selection uses `PESSIMISTIC_WRITE` with the Hibernate skip-locked hint. Updating claims and building event DTOs happen in one short transaction.
+5. The manager publishes each event outside the database transaction. The publisher waits up to five seconds for its correlated confirmation and requires ACK with no returned unroutable message.
+6. Successful publication is followed by outbox deletion in the repository transaction. Publication or deletion failure is logged with the order ID. The pending entry remains eligible after claim expiry. Interruption stops the current batch.
+
+The publisher emits JSON containing `orderId`, `sku`, and `quantity`, with persistent delivery and a stable message ID based on order ID. Each send attempt has its own correlation ID. The exchange is `inventory.events` (direct, durable), the routing/binding key is `inventory.reserved`, and the durable queue is `fulfillment.reservations`.
+
+`claimed_until` is introduced by V5 as a timestamp with time zone. It is not an exactly-once guarantee: slow workers can outlive the lease, and a crash between successful publication and deletion can cause duplicates. Fulfillment must eventually deduplicate by order ID. An expired claim test uses a saved timestamp in the past instead of sleeping. A separate held-lock test has not been performed.
+
+### Run the producer workflow
+
+From this experiment directory, start infrastructure:
+
+```bash
+docker compose up -d
+```
+
+RabbitMQ image, hostname, credentials, AMQP host port, and management host port are supplied by `.env`. The verified broker version reported by the developer was 4.4.1; the intended image is `rabbitmq:4.4.1-management`. The management UI is at <http://localhost:15672> with the default configured host port. Use the configured local credentials; none are included here. The RabbitMQ data volume and stable hostname preserve broker state across replacement.
+
+From `inventory-service`, start the application (port 8080 must be available):
+
+```bash
+./mvnw spring-boot:run
+```
+
+Normal configuration sets `inventory.outbox.scheduling.enabled=true`. The `test` profile overrides it to false, excluding the scheduler bean while retaining the manager for explicit test calls.
+
+With seeded `BOOK-JAVA` stock available, submit:
+
+```bash
+curl -i -X POST http://localhost:8080/reservations \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "orderId": "c54087e1-5a96-4c88-9194-626f79970001",
+    "sku": "BOOK-JAVA",
+    "quantity": 2
+  }'
+```
+
+A reserved response identifies the order, status `RESERVED`, and a null rejection reason. Reusing that order ID returns the committed decision; it does not deduct again or recreate a removed outbox entry. For a new attempt, use a new UUID. Repeated new orders consume stock and may eventually be rejected.
+
+Without a consumer, the message waits in `fulfillment.reservations`. In the RabbitMQ UI, inspect that queue for the event. After the scheduler successfully publishes, verify in PostgreSQL:
+
+```sql
+SELECT * FROM reservation_outbox
+WHERE order_id = 'c54087e1-5a96-4c88-9194-626f79970001';
+
+SELECT * FROM reservation_decision
+WHERE order_id = 'c54087e1-5a96-4c88-9194-626f79970001';
+```
+
+Expected: no pending outbox row and a retained reservation decision. A zero-row outbox result alone is insufficient evidence of delivery; correlate it with the observed message and order ID. Avoid consuming the UI message if you intend to use it for a later consumer exercise.
+
+### Verification evidence
+
+The developer reported a successful HTTP call, observed its published message in RabbitMQ, and confirmed that the outbox query returned no rows. The decision row's retention is covered by automated manager tests, not a separately supplied manual query result.
+
+The assistant observed **23 passing tests** from `./mvnw clean test` after the November 25 test refactor. The developer subsequently reported **23 passing tests** from `./mvnw test` after adding the scheduler and its test-profile exclusion. No new test run was performed for this documentation update, and no later full-suite run after adding the controller is claimed.
+
+Relevant targeted test commands:
+
+```bash
+./mvnw -Dtest=InventoryReservedPublisherTest,InventoryReservedPublisherUnitTest test
+./mvnw -Dtest=ReservationOutboxServiceTest test
+./mvnw -Dtest=ReservationOutboxManagerTest test
+```
+
+Coverage includes real event delivery, missing-binding returns, simulated broker NACK, persisted claim/expiry recovery, distinct concurrent claims, manager success/failure retention, and successful retry after restoring routing. Claim tests do not guarantee overlapping locked selections. The five-second confirmation timeout does not bound every network call. Neither broker ACK nor outbox deletion means a shipment was created.
+
+Test support under `src/test/java/com/pipita/inventory/support` centralizes tracked database fixtures, dependency-ordered cleanup, broker resource setup, and bounded worker completion. Broker test classes use separate queue/exchange names. Concurrency helpers retain data if workers cannot be stopped. Tests remain nontransactional at the class level so production service commits and rollbacks remain observable.
+
+**Single next action:** Scaffold Fulfillment Service as an independent Maven project under order-fulfillment, then implement durable, duplicate-safe shipment creation from InventoryReserved events one small step at a time.
